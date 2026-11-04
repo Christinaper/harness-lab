@@ -38,6 +38,17 @@ TIMEOUT = 30                  # 单条命令的最长运行秒数
 MAX_OUTPUT = int(os.environ.get("HARNESS_MAX_OUTPUT", "8000"))   # 回传给模型的单条工具输出上限(字符)
 LOG_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs")
 
+# ---- 实验开关(默认全部关闭,行为与之前完全一样)----
+# 研究"截断"时,告知模型有两个渠道:①工具描述里提前写明上限 ②截断处的说明文字。
+#   A 组(默认):①② 都有
+#   B 组:HARNESS_NO_NOTICE=1                      只去掉②
+#   C 组:HARNESS_NO_NOTICE=1 HARNESS_NO_LIMIT_DESC=1   ①② 都去掉 = 静默截断
+NOTICE = os.environ.get("HARNESS_NO_NOTICE") != "1"
+LIMIT_IN_DESC = os.environ.get("HARNESS_NO_LIMIT_DESC") != "1"
+# 固定实验变量:只允许与这个字符串完全相同的命令,其他命令由代码直接拒绝。
+# 提示词里的"不要改命令"是软约束,模型会重新解释任务;这里是硬约束。
+ONLY_CMD = os.environ.get("HARNESS_ONLY_CMD")
+
 # 告诉模型有哪些工具,以及它们的限制。模型只能"请求"调用,真正执行的是下面的 run_bash。
 TOOLS = [{
     "type": "function",
@@ -46,8 +57,9 @@ TOOLS = [{
         "description": (
             "在当前目录执行一条 bash 命令,返回退出码、stdout 和 stderr。"
             f"单条命令最多运行 {TIMEOUT} 秒,超时会被终止。"
-            f"输出超过 {MAX_OUTPUT} 字符时只保留开头和结尾,"
-            "所以输出可能很多时,请先用 head/tail/grep/wc 缩小范围。"
+            + (f"输出超过 {MAX_OUTPUT} 字符时只保留开头和结尾,"
+               "所以输出可能很多时,请先用 head/tail/grep/wc 缩小范围。"
+               if LIMIT_IN_DESC else "")
         ),
         "parameters": {
             "type": "object",
@@ -93,9 +105,8 @@ def clip(output: str) -> str:
         return output
     half = MAX_OUTPUT // 2
     cut = len(output) - 2 * half
-    return (output[:half]
-            + f"\n...[已截断中间 {cut} 个字符;请用 grep/head/tail/wc 缩小范围再看]...\n"
-            + output[-half:])
+    mid = f"\n...[已截断中间 {cut} 个字符;请用 grep/head/tail/wc 缩小范围再看]...\n" if NOTICE else ""
+    return output[:half] + mid + output[-half:]
 
 
 def print_report() -> None:
@@ -165,7 +176,12 @@ def main(task: str) -> None:
     client = OpenAI(api_key=os.environ["DEEPSEEK_API_KEY"], base_url="https://api.deepseek.com")
     os.makedirs(LOG_DIR, exist_ok=True)
     _log_file = os.path.join(LOG_DIR, datetime.datetime.now().strftime("run-%Y%m%d-%H%M%S-%f.jsonl"))
-    log({"event": "task", "task": task, "model": MODEL, "max_output": MAX_OUTPUT})
+    log({"event": "task", "task": task, "model": MODEL, "max_output": MAX_OUTPUT,
+         "notice": NOTICE, "limit_in_desc": LIMIT_IN_DESC, "only_cmd": ONLY_CMD})
+    if not (NOTICE and LIMIT_IN_DESC) or ONLY_CMD:
+        print(f"[实验条件] 截断说明文字={'开' if NOTICE else '关'} "
+              f"工具描述写上限={'开' if LIMIT_IN_DESC else '关'} "
+              f"固定命令={'是' if ONLY_CMD else '否'}")
     print(f"[日志] {_log_file}")
 
     messages = [
@@ -226,7 +242,10 @@ def main(task: str) -> None:
                     continue
 
                 print(f"$ {command}")
-                approved = ask_permission(command)
+                if ONLY_CMD is not None and command != ONLY_CMD:
+                    approved = False   # 硬约束:由代码拒绝,不问人,也不经过模型
+                else:
+                    approved = ask_permission(command)
                 _executed.append((command, approved))                      # 先记后做 ①
                 log({"event": "tool_call", "step": step + 1,               # 先记后做 ②
                      "command": command, "approved": approved})
@@ -234,8 +253,12 @@ def main(task: str) -> None:
                     output = run_bash(command)
                 else:
                     # 被拒绝也要作为"观察"回传,模型才知道要换条路,而不是卡住
-                    output = ("denied: the user refused to run this command. "
-                              "Do not retry it; try a different approach or explain.")
+                    if ONLY_CMD is not None and command != ONLY_CMD:
+                        output = ("denied: this run only allows exactly this command: "
+                                  f"{ONLY_CMD}. Run it unchanged, or explain.")
+                    else:
+                        output = ("denied: the user refused to run this command. "
+                                  "Do not retry it; try a different approach or explain.")
                 model_output = clip(output)   # 模型看到的(可能被截断)
                 log({"event": "tool_result", "step": step + 1,
                      "output": output,                           # 日志里是完整输出
