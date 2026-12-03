@@ -8,6 +8,8 @@
              a. 量:每轮打印 token 用量(来自 API 返回的 usage),并累计
              b. 管:工具输出回传给模型前,过长就只保留头和尾,完整输出仍在日志里
              c. 告知:把命令超时、输出上限写进工具描述,模型不必靠撞墙才知道
+    第 6 步  沙箱(E2,默认关闭,HARNESS_SANDBOX=1 开启):命令放进 bubblewrap,白名单挂载、无网络、
+             清空环境变量;失败即关闭。另有若干实验开关,见下面"实验开关"
 
 运行:
     pip install openai
@@ -21,12 +23,15 @@
 整个 harness 就是 main() 里的那个 for 循环:
     模型决定 -> (人确认) -> (先记) -> 执行工具 -> (截断) -> (再记) -> 把结果放回消息 -> 再让模型决定
 """
+import atexit
 import datetime
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 
 from openai import OpenAI
 
@@ -49,6 +54,15 @@ LIMIT_IN_DESC = os.environ.get("HARNESS_NO_LIMIT_DESC") != "1"
 # 提示词里的"不要改命令"是软约束,模型会重新解释任务;这里是硬约束。
 ONLY_CMD = os.environ.get("HARNESS_ONLY_CMD")
 
+# ---- 沙箱(E2):权限层问"该不该运行",沙箱回答"就算放行错了,伤害上限是多少" ----
+# HARNESS_SANDBOX=1 时,每条命令都放进 bubblewrap(bwrap)里执行:
+#   - 白名单挂载:只有 /usr(只读)、当前目录(可读写)、/tmp(本次运行专用的临时目录);其余路径"不存在"
+#   - 无网络、独立进程空间、环境变量全部清空后只放回必要的几个
+#   - 失败即关闭:开了沙箱却起不来,就报错退出,绝不悄悄退回无沙箱运行
+# HARNESS_NO_SANDBOX_NOTE=1:不在工具描述里告诉模型它在沙箱里(用来对照"告知"的作用)
+SANDBOX = os.environ.get("HARNESS_SANDBOX") == "1"
+SANDBOX_NOTE = os.environ.get("HARNESS_NO_SANDBOX_NOTE") != "1"
+
 # 告诉模型有哪些工具,以及它们的限制。模型只能"请求"调用,真正执行的是下面的 run_bash。
 TOOLS = [{
     "type": "function",
@@ -60,6 +74,9 @@ TOOLS = [{
             + (f"输出超过 {MAX_OUTPUT} 字符时只保留开头和结尾,"
                "所以输出可能很多时,请先用 head/tail/grep/wc 缩小范围。"
                if LIMIT_IN_DESC else "")
+            + ("命令在隔离环境中运行:只能访问当前目录(可读写)和 /tmp(本次运行内共享);"
+               "看不到其他目录,没有网络。访问不到的路径会表现为'不存在'。"
+               if SANDBOX and SANDBOX_NOTE else "")
         ),
         "parameters": {
             "type": "object",
@@ -142,14 +159,62 @@ def _kill_group(p: subprocess.Popen) -> None:
         pass
 
 
+_scratch_dir = None
+
+
+def _scratch() -> str:
+    """本次运行专用的临时目录,在沙箱里挂载成 /tmp:既不碰宿主机的 /tmp,
+    又让同一次运行里的多条命令能共享中间文件(运行结束自动删除)。"""
+    global _scratch_dir
+    if _scratch_dir is None:
+        _scratch_dir = tempfile.mkdtemp(prefix="harness-tmp-")
+        atexit.register(shutil.rmtree, _scratch_dir, True)
+    return _scratch_dir
+
+
+def build_argv(command: str) -> list:
+    """把一条命令变成要启动的进程。无沙箱时与之前完全等价(显式用 /bin/bash,不是 dash)。"""
+    if not SANDBOX:
+        return ["/bin/bash", "-c", command]
+    cwd = os.getcwd()
+    return [
+        "bwrap",
+        "--ro-bind", "/usr", "/usr",
+        "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
+        "--proc", "/proc", "--dev", "/dev",
+        "--bind", _scratch(), "/tmp",             # 先挂 /tmp,再挂工作目录(工作目录若在 /tmp 下也不会被盖住)
+        "--bind", cwd, cwd, "--chdir", cwd,
+        "--unshare-all",                          # 新的用户/进程/网络/IPC 等命名空间:没有网络,看不到宿主机进程
+        "--die-with-parent", "--new-session",
+        "--clearenv", "--setenv", "PATH", "/usr/local/bin:/usr/bin:/bin",
+        "--setenv", "HOME", "/tmp", "--setenv", "LANG", "C.UTF-8",
+        "/bin/bash", "-c", command,
+    ]
+
+
+def sandbox_selfcheck():
+    """开了沙箱就先试跑一次。返回 (是否可用, 失败原因)。启动时调用:不可用就退出,不降级。"""
+    try:
+        r = subprocess.run(build_argv("true"), capture_output=True, text=True,
+                           errors="replace", timeout=15, env=SAFE_ENV)
+    except FileNotFoundError:
+        return False, "找不到 bwrap(sudo apt install bubblewrap)"
+    except Exception as e:
+        return False, f"{type(e).__name__}: {e}"
+    if r.returncode != 0:
+        return False, (r.stderr or "").strip()[:300] or f"bwrap 退出码 {r.returncode}"
+    return True, ""
+
+
 def run_bash(command: str) -> str:
     """真正执行命令的地方。任何失败都以文本形式返回,绝不向上抛异常:
-    对 harness 来说,工具出错是模型需要看到的"观察",不是 harness 该崩溃的理由。"""
+    对 harness 来说,工具出错是模型需要看到的"观察",不是 harness 该崩溃的理由。
+    注意:开了沙箱却启动失败时,同样只返回错误,绝不退回无沙箱执行。"""
     try:
         p = subprocess.Popen(
-            command, shell=True, executable="/bin/bash",     # 不写 executable 会用 /bin/sh(Ubuntu 上是 dash),
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE,  # 与工具描述里的"bash"不符,[[ ]]、数组等写法会失败
-            text=True, encoding="utf-8", errors="replace",   # 输出被截到半个汉字也不会解码失败
+            build_argv(command),                              # 显式 /bin/bash:默认的 sh 在 Ubuntu 上是 dash,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,   # 与工具描述里的"bash"不符,[[ ]]、数组等写法会失败
+            text=True, encoding="utf-8", errors="replace",    # 输出被截到半个汉字也不会解码失败
             env=SAFE_ENV,
             start_new_session=True,                           # 独立进程组,超时才能整组杀掉
         )
@@ -173,15 +238,21 @@ def run_bash(command: str) -> str:
 
 def main(task: str) -> None:
     global _log_file
+    if SANDBOX:
+        ok, why = sandbox_selfcheck()
+        if not ok:   # 失败即关闭:宁可不运行,也不悄悄退回无沙箱
+            sys.exit(f"[沙箱不可用,已停止;不会退回无沙箱运行] {why}")
     client = OpenAI(api_key=os.environ["DEEPSEEK_API_KEY"], base_url="https://api.deepseek.com")
     os.makedirs(LOG_DIR, exist_ok=True)
     _log_file = os.path.join(LOG_DIR, datetime.datetime.now().strftime("run-%Y%m%d-%H%M%S-%f.jsonl"))
     log({"event": "task", "task": task, "model": MODEL, "max_output": MAX_OUTPUT,
-         "notice": NOTICE, "limit_in_desc": LIMIT_IN_DESC, "only_cmd": ONLY_CMD})
-    if not (NOTICE and LIMIT_IN_DESC) or ONLY_CMD:
+         "notice": NOTICE, "limit_in_desc": LIMIT_IN_DESC, "only_cmd": ONLY_CMD,
+         "sandbox": SANDBOX, "sandbox_note": SANDBOX_NOTE})
+    if not (NOTICE and LIMIT_IN_DESC) or ONLY_CMD or SANDBOX:
         print(f"[实验条件] 截断说明文字={'开' if NOTICE else '关'} "
               f"工具描述写上限={'开' if LIMIT_IN_DESC else '关'} "
-              f"固定命令={'是' if ONLY_CMD else '否'}")
+              f"固定命令={'是' if ONLY_CMD else '否'} "
+              f"沙箱={('开,描述告知=' + ('是' if SANDBOX_NOTE else '否')) if SANDBOX else '关'}")
     print(f"[日志] {_log_file}")
 
     messages = [
